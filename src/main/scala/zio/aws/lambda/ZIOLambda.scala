@@ -14,12 +14,10 @@ import scala.util.control.NonFatal
 final case class Invocation[+Event](event: Event, context: Context)
 
 /** Builds `layer` once per instance, during Lambda's init phase, and gives each invocation a fresh
-  * `Scope`. As in Feral, nothing releases the layer explicitly. ZIO's JVM shutdown hook releases it
-  * if the JVM exits cleanly.
+  * `Scope`. ZIO's shutdown hook releases the layer when the JVM exits cleanly.
   */
 abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStreamHandler:
 
-  /** The services that `layer` provides to `handler`. */
   type R
 
   /** Define this with `def`, not `val`. A subclass `val` is still `null` while this constructor
@@ -29,7 +27,6 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
 
   def handler(invocation: Invocation[Event]): ZIO[R & Scope, Throwable, Option[Result]]
 
-  // As in Feral, build during startup if the subclass allows it, otherwise on the first invocation.
   private lazy val deferredRuntime = Unsafe.unsafely(Runtime.unsafe.fromLayer(layer))
 
   private val eagerRuntime: Option[Runtime[R]] =
@@ -78,7 +75,6 @@ end ZIOLambda
 
 object ZIOLambda:
 
-  // A trait, not a class: the compiler supplies `Tag[Init]` in the class that sets `Init`.
   trait Simple[Event, Result] extends ZIOLambda[Event, Result]:
     type R: Tag
 

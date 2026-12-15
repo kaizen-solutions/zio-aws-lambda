@@ -1,9 +1,10 @@
 package zio.aws.lambda
 
 import com.amazonaws.services.lambda.runtime as aws
-import io.circe.{Decoder, DecodingFailure, Encoder, Json, ParsingFailure}
-import munit.FunSuite
-import zio.{Duration, FiberFailure, Scope, ZIO, ZLayer}
+import io.circe.*
+import zio.{Duration, FiberFailure, Ref, Scope, ZIO, ZLayer}
+import zio.test.*
+import zio.test.Assertion.{containsString, hasMessage, isSubtype, throws, throwsA}
 
 import java.io.{ByteArrayInputStream, ByteArrayOutputStream, PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -16,11 +17,12 @@ final case class Response(message: String, requestId: String) derives Encoder.As
 final class GreetingLambda extends ZIOLambda.Simple[Greeting, Response]:
   type R = Unit
 
-  override def layer                                             = ZLayer.succeed(())
+  override val layer = ZLayer.succeed(())
+
   override def apply(event: Greeting, context: Context, init: R) =
     ZIO.some(Response(s"Hello, ${event.name}", context.awsRequestId))
 
-class ZIOLambdaSuite extends FunSuite:
+object ZIOLambdaSuite extends ZIOSpecDefault:
   private class TestContext extends aws.Context:
     override def getAwsRequestId()                     = "req-1"
     override def getLogGroupName()                     = "group"
@@ -54,260 +56,296 @@ class ZIOLambdaSuite extends FunSuite:
     try (body, buffer.toString(UTF_8))
     finally System.setErr(original)
 
-  test(
-    "AWS can instantiate the handler and the derived codecs handle UTF-8 events and results"
-  ) {
-    val lambda = classOf[GreetingLambda].getConstructor().newInstance()
-    assertEquals(
-      invoke(lambda, """{"name":"Zoë 🌍"}"""),
-      """{"message":"Hello, Zoë 🌍","requestId":"req-1"}"""
-    )
-  }
+  override def spec = suite("ZIOLambda")(
+    test(
+      "AWS can instantiate the handler and the derived codecs handle UTF-8 events and results"
+    ) {
+      val lambda   = classOf[GreetingLambda].getConstructor().newInstance()
+      val response = invoke(lambda, """{"name":"Zoë 🌍"}""")
+      assertTrue(response == """{"message":"Hello, Zoë 🌍","requestId":"req-1"}""")
+    },
+    test(
+      "streams a large event, flushes the response and leaves both AWS streams open"
+    ) {
+      val name  = "abc" * 100000
+      val input =
+        new ByteArrayInputStream(s"""{"name":"$name"}""".getBytes(UTF_8)):
+          override def close(): Unit = throw new AssertionError("closed input")
 
-  test(
-    "streams a large event, flushes the response and leaves both AWS streams open"
-  ) {
-    val name  = "abc" * 100000
-    val input =
-      new ByteArrayInputStream(s"""{"name":"$name"}""".getBytes(UTF_8)):
-        override def close(): Unit = fail("closed input")
-    var flushed = false
-    val output  = new ByteArrayOutputStream():
-      override def flush(): Unit = flushed = true
-      override def close(): Unit = fail("closed output")
-    new GreetingLambda().handleRequest(input, output, new TestContext)
-    assert(flushed)
-    assertEquals(
-      output.toString(UTF_8),
-      s"""{"message":"Hello, $name","requestId":"req-1"}"""
-    )
-  }
+      var flushed = false
 
-  test(
-    "the layer is eager and shared, but invocation scopes close after every call"
-  ) {
-    val acquired    = new AtomicInteger()
-    val released    = new AtomicInteger()
-    val finalized   = new AtomicInteger()
-    val sharedLayer = ZLayer.scoped {
-      ZIO.acquireRelease(ZIO.succeed {
-        acquired.incrementAndGet()
-        new AtomicInteger()
-      })(_ => ZIO.succeed(released.incrementAndGet()).unit)
-    }
-    val lambda = new ZIOLambda[String, String]:
-      type R = AtomicInteger
-      override def layer                                   = sharedLayer
-      override def handler(invocation: Invocation[String]) =
-        for
-          counter <- ZIO.service[AtomicInteger]
-          _       <- ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit)
-          count   <- ZIO.succeed(counter.incrementAndGet())
-        yield Some(s"${invocation.event}-$count")
-    assertEquals(acquired.get(), 1)
-    assertEquals(invoke(lambda, "\"a\""), "\"a-1\"")
-    assertEquals(finalized.get(), 1)
-    assertEquals(invoke(lambda, "\"b\""), "\"b-2\"")
-    assertEquals(finalized.get(), 2)
-    assertEquals(acquired.get(), 1)
-    assertEquals(released.get(), 0)
-  }
+      val output = new ByteArrayOutputStream():
+        override def flush(): Unit = flushed = true
+        override def close(): Unit = throw new AssertionError("closed output")
 
-  test(
-    "failed initialization releases resources already acquired by the layer"
-  ) {
-    val released     = new AtomicInteger()
-    val error        = new IllegalStateException("initialization failed")
-    val failingLayer = ZLayer.scoped {
-      ZIO.acquireRelease(ZIO.unit)(_ => ZIO.succeed(released.incrementAndGet()).unit) *>
-        ZIO.fail(error).as("unreachable")
-    }
-    val failure = intercept[FiberFailure] {
-      new ZIOLambda[String, String]:
-        type R = String
-        override def layer                                   = failingLayer
-        override def handler(invocation: Invocation[String]) =
-          ZIO.some(invocation.event)
-    }
-    assertEquals(failure.getCause, error)
-    assertEquals(released.get(), 1)
-  }
+      new GreetingLambda()
+        .handleRequest(input, output, new TestContext)
 
-  test(
-    "Simple builds its layer once during startup and passes the service to every invocation"
-  ) {
-    val acquired = new AtomicInteger()
-    val released = new AtomicInteger()
-    val lambda   = new ZIOLambda.Simple[String, String]:
-      type R = AtomicInteger
-
-      override def layer = ZLayer.scoped {
+      assertTrue(
+        flushed,
+        output.toString(UTF_8) == s"""{"message":"Hello, $name","requestId":"req-1"}"""
+      )
+    },
+    test(
+      "the layer is eager and shared, but invocation scopes close after every call"
+    ) {
+      val acquired    = new AtomicInteger()
+      val released    = new AtomicInteger()
+      val finalized   = new AtomicInteger()
+      val sharedLayer = ZLayer.scoped {
         ZIO.acquireRelease(ZIO.succeed {
           acquired.incrementAndGet()
           new AtomicInteger()
         })(_ => ZIO.succeed(released.incrementAndGet()).unit)
       }
-      override def apply(event: String, context: Context, init: R) =
-        ZIO.some(s"$event-${init.incrementAndGet()}")
-    assertEquals(acquired.get(), 1)
-    assertEquals(invoke(lambda, "\"a\""), "\"a-1\"")
-    assertEquals(invoke(lambda, "\"b\""), "\"b-2\"")
-    assertEquals(acquired.get(), 1)
-    assertEquals(released.get(), 0)
-  }
+      val lambda = new ZIOLambda[String, String]:
+        type R = AtomicInteger
+        override def layer = sharedLayer
 
-  test(
-    "a val layer falls back to building on the first invocation, as in Feral"
-  ) {
-    val acquired = new AtomicInteger()
-    def counter  = ZIO.succeed {
-      acquired.incrementAndGet()
-      new AtomicInteger()
+        override def handler(invocation: Invocation[String]) =
+          for
+            counter <- ZIO.service[AtomicInteger]
+            _       <- ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit)
+            count   <- ZIO.succeed(counter.incrementAndGet())
+          yield Option(s"${invocation.event}-$count")
+
+      val atStartup  = acquired.get()
+      val first      = invoke(lambda, "\"a\"")
+      val afterFirst = finalized.get()
+      val second     = invoke(lambda, "\"b\"")
+
+      assertTrue(
+        atStartup == 1,
+        first == "\"a-1\"",
+        afterFirst == 1,
+        second == "\"b-2\"",
+        finalized.get() == 2,
+        acquired.get() == 1,
+        released.get() == 0
+      )
+    },
+    test(
+      "failed initialization releases resources already acquired by the layer"
+    ) {
+      val released     = new AtomicInteger()
+      val error        = new IllegalStateException("initialization failed")
+      val failingLayer = ZLayer.scoped {
+        ZIO.acquireRelease(ZIO.unit)(_ => ZIO.succeed(released.incrementAndGet()).unit) *>
+          ZIO.fail(error).as("unreachable")
+      }
+      ZIO
+        .attempt {
+          new ZIOLambda[String, String]:
+            type R = String
+
+            override def layer = failingLayer
+
+            override def handler(invocation: Invocation[String]) =
+              ZIO.some(invocation.event)
+        }
+        .flip
+        .map { failure =>
+          assertTrue(
+            failure.isInstanceOf[FiberFailure],
+            failure.getCause == error,
+            released.get() == 1
+          )
+        }
+    },
+    test(
+      "Simple builds its layer once during startup and passes the service to every invocation"
+    ) {
+      val acquired = new AtomicInteger()
+      val released = new AtomicInteger()
+      val lambda   = new ZIOLambda.Simple[String, String]:
+        type R = AtomicInteger
+
+        override def layer = ZLayer.scoped {
+          ZIO.acquireRelease(ZIO.succeed {
+            acquired.incrementAndGet()
+            new AtomicInteger()
+          })(_ => ZIO.succeed(released.incrementAndGet()).unit)
+        }
+        override def apply(event: String, context: Context, init: R) =
+          ZIO.some(s"$event-${init.incrementAndGet()}")
+      val atStartup = acquired.get()
+      val first     = invoke(lambda, "\"a\"")
+      val second    = invoke(lambda, "\"b\"")
+      assertTrue(
+        atStartup == 1,
+        first == "\"a-1\"",
+        second == "\"b-2\"",
+        acquired.get() == 1,
+        released.get() == 0
+      )
+    },
+    test(
+      "a val layer falls back to building on the first invocation, as in Feral"
+    ) {
+      val acquired = new AtomicInteger()
+      def counter  = ZIO.succeed {
+        acquired.incrementAndGet()
+        new AtomicInteger()
+      }
+      val (full, fullWarning) = withStderr(new ZIOLambda[String, String]:
+        type R = AtomicInteger
+        override val layer                                   = ZLayer.fromZIO(counter)
+        override def handler(invocation: Invocation[String]) =
+          ZIO.serviceWith[AtomicInteger](count =>
+            Some(s"${invocation.event}-${count.incrementAndGet()}")
+          ))
+      val (simple, simpleWarning) = withStderr(new ZIOLambda.Simple[String, String]:
+        type R = AtomicInteger
+        override val layer                                           = ZLayer.fromZIO(counter)
+        override def apply(event: String, context: Context, init: R) =
+          ZIO.some(s"$event-${init.incrementAndGet()}"))
+      val atStartup = acquired.get()
+      val first     = invoke(full, "\"a\"")
+      val second    = invoke(simple, "\"b\"")
+      val third     = invoke(full, "\"c\"")
+      assertTrue(
+        fullWarning.contains("try replacing any `val`s"),
+        simpleWarning.contains("try replacing any `val`s"),
+        atStartup == 0,
+        first == "\"a-1\"",
+        second == "\"b-1\"",
+        third == "\"c-2\"",
+        acquired.get() == 2
+      )
+    },
+    test(
+      "malformed JSON and invalid event fields are rejected before the handler runs"
+    ) {
+      val lambda = new GreetingLambda()
+      assert(invoke(lambda, "{"))(throwsA[ParsingFailure]) &&
+      assert(invoke(lambda, """{"name":1}"""))(
+        throws(isSubtype[DecodingFailure](hasMessage(containsString("name"))))
+      )
+    },
+    test(
+      "failure and None both finalize request resources and leave the handler usable"
+    ) {
+      val finalized = new AtomicInteger()
+      val lambda    = new ZIOLambda.Simple[Boolean, Json]:
+        type R = Unit
+        override def layer                                            = ZLayer.succeed(())
+        override def apply(event: Boolean, context: Context, init: R) =
+          ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit) *>
+            (if event then ZIO.fail(new IllegalArgumentException("bad event"))
+             else ZIO.none)
+      for
+        failure <- ZIO.attempt(invoke(lambda, "true")).flip
+        afterFailure = finalized.get()
+        response <- ZIO.attempt(invoke(lambda, "false"))
+      yield assertTrue(
+        failure.isInstanceOf[IllegalArgumentException],
+        failure.getMessage == "bad event",
+        afterFailure == 1,
+        response == "",
+        finalized.get() == 2
+      )
+    },
+    test(
+      "deadline interrupts the invocation, closes its scope and fails with no response"
+    ) {
+      val finalized = new AtomicInteger()
+      val lambda    = new ZIOLambda.Simple[Unit, Unit]:
+        type R = Unit
+        override def layer = ZLayer.succeed(())
+        override def apply(
+            event: Unit,
+            context: Context,
+            init: R
+        ): ZIO[Scope, Throwable, Option[Unit]] =
+          ZIO.addFinalizer(
+            ZIO.succeed(finalized.incrementAndGet()).unit
+          ) *> ZIO.never
+      def timed(millis: Int) = new TestContext:
+        override def getRemainingTimeInMillis() = millis
+      val output = new ByteArrayOutputStream()
+      for
+        timeout <- ZIO.attempt(invoke(lambda, "{}", timed(250), output)).flip
+        bytesAfterTimeout     = output.size()
+        finalizedAfterTimeout = finalized.get()
+        expired <- ZIO.attempt(invoke(lambda, "{}", timed(0), output)).flip
+      yield assertTrue(
+        timeout.isInstanceOf[TimeoutException],
+        timeout.getMessage == "Invocation timed out after 250ms",
+        bytesAfterTimeout == 0,
+        finalizedAfterTimeout == 1,
+        expired.isInstanceOf[TimeoutException],
+        output.size() == 0,
+        finalized.get() == 1
+      )
+    },
+    test(
+      "context captures invocation metadata and reads remaining time on each execution"
+    ) {
+      val budget  = new AtomicInteger(10000)
+      val context = new TestContext:
+        override def getRemainingTimeInMillis() = budget.getAndDecrement()
+      Ref.make(assertNever("handler was not invoked")).flatMap { checks =>
+        val lambda = new ZIOLambda.Simple[Json, Json]:
+          type R = Unit
+          override def layer                                     = ZLayer.succeed(())
+          override def apply(event: Json, ctx: Context, init: R) =
+            for
+              first  <- ctx.remainingTime
+              second <- ctx.remainingTime
+              _      <- checks.set(
+                assertTrue(
+                  first == Duration.fromMillis(9999),
+                  second == Duration.fromMillis(9998),
+                  ctx.functionName == "function",
+                  ctx.functionVersion == "42",
+                  ctx.invokedFunctionArn == "arn",
+                  ctx.memoryLimitInMB == 512,
+                  ctx.logGroupName == "group",
+                  ctx.logStreamName == "stream",
+                  ctx.identity.isEmpty,
+                  ctx.clientContext.isEmpty
+                )
+              )
+            yield Some(event)
+        val response = invoke(lambda, """{ "a": 1 }""", context)
+        checks.get.map(_ && assertTrue(response == """{"a":1}"""))
+      }
+    },
+    test(
+      "Cognito and mobile context retain valid custom JSON and ignore malformed values"
+    ) {
+      val ctx = Context.fromJava(new TestContext:
+        override def getIdentity() = new aws.CognitoIdentity:
+          override def getIdentityId()     = "id"
+          override def getIdentityPoolId() = "pool"
+        override def getClientContext() = new aws.ClientContext:
+          override def getClient() = new aws.Client:
+            override def getInstallationId() = "installation"
+            override def getAppTitle()       = "app"
+            override def getAppVersionName() = "version"
+            override def getAppVersionCode() = "code"
+            override def getAppPackageName() = "package"
+          override def getEnvironment() = java.util.Map.of(
+            "platformVersion",
+            "17",
+            "platform",
+            "ios",
+            "make",
+            "make",
+            "model",
+            "model",
+            "locale",
+            "fr"
+          )
+          override def getCustom() =
+            java.util.Map.of("key", "[1,true]", "bad", "{"))
+      val mobile = ctx.clientContext.get
+      assertTrue(
+        ctx.identity == Some(CognitoIdentity("id", "pool")),
+        mobile.client == ClientContextClient("installation", "app", "version", "code", "package"),
+        mobile.env == ClientContextEnv("17", "ios", "make", "model", "fr"),
+        mobile.custom.toJson.noSpaces == """{"key":[1,true]}"""
+      )
     }
-    val (full, fullWarning) = withStderr(new ZIOLambda[String, String]:
-      type R = AtomicInteger
-      override val layer                                   = ZLayer.fromZIO(counter)
-      override def handler(invocation: Invocation[String]) =
-        ZIO.serviceWith[AtomicInteger](count =>
-          Some(s"${invocation.event}-${count.incrementAndGet()}")
-        ))
-    val (simple, simpleWarning) = withStderr(new ZIOLambda.Simple[String, String]:
-      type R = AtomicInteger
-      override val layer                                           = ZLayer.fromZIO(counter)
-      override def apply(event: String, context: Context, init: R) =
-        ZIO.some(s"$event-${init.incrementAndGet()}"))
-    assert(fullWarning.contains("try replacing any `val`s"), fullWarning)
-    assert(simpleWarning.contains("try replacing any `val`s"), simpleWarning)
-    assertEquals(acquired.get(), 0)
-    assertEquals(invoke(full, "\"a\""), "\"a-1\"")
-    assertEquals(invoke(simple, "\"b\""), "\"b-1\"")
-    assertEquals(invoke(full, "\"c\""), "\"c-2\"")
-    assertEquals(acquired.get(), 2)
-  }
-
-  test(
-    "malformed JSON and invalid event fields are rejected before the handler runs"
-  ) {
-    val lambda = new GreetingLambda()
-    val _      = intercept[ParsingFailure](invoke(lambda, "{"))
-    val error  = intercept[DecodingFailure](invoke(lambda, """{"name":1}"""))
-    assert(error.getMessage.contains("name"))
-  }
-
-  test(
-    "failure and None both finalize request resources and leave the handler usable"
-  ) {
-    val finalized = new AtomicInteger()
-    val lambda    = new ZIOLambda.Simple[Boolean, Json]:
-      type R = Unit
-      override def layer                                            = ZLayer.succeed(())
-      override def apply(event: Boolean, context: Context, init: R) =
-        ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit) *>
-          (if event then ZIO.fail(new IllegalArgumentException("bad event"))
-           else ZIO.none)
-    val failure = intercept[IllegalArgumentException](invoke(lambda, "true"))
-    assertEquals(failure.getMessage, "bad event")
-    assertEquals(finalized.get(), 1)
-    assertEquals(invoke(lambda, "false"), "")
-    assertEquals(finalized.get(), 2)
-  }
-
-  test(
-    "deadline interrupts the invocation, closes its scope and fails with no response"
-  ) {
-    val finalized = new AtomicInteger()
-    val lambda    = new ZIOLambda.Simple[Unit, Unit]:
-      type R = Unit
-      override def layer = ZLayer.succeed(())
-      override def apply(
-          event: Unit,
-          context: Context,
-          init: R
-      ): ZIO[Scope, Throwable, Option[Unit]] =
-        ZIO.addFinalizer(
-          ZIO.succeed(finalized.incrementAndGet()).unit
-        ) *> ZIO.never
-    def timed(millis: Int) = new TestContext:
-      override def getRemainingTimeInMillis() = millis
-    val output  = new ByteArrayOutputStream()
-    val timeout = intercept[TimeoutException](
-      invoke(lambda, "{}", timed(250), output)
-    )
-    assertEquals(timeout.getMessage, "Invocation timed out after 250ms")
-    assertEquals(output.size(), 0)
-    assertEquals(finalized.get(), 1)
-    val _ = intercept[TimeoutException](invoke(lambda, "{}", timed(0), output))
-    assertEquals(output.size(), 0)
-    assertEquals(finalized.get(), 1)
-  }
-
-  test(
-    "context captures invocation metadata and reads remaining time on each execution"
-  ) {
-    val budget  = new AtomicInteger(10000)
-    val context = new TestContext:
-      override def getRemainingTimeInMillis() = budget.getAndDecrement()
-    val lambda = new ZIOLambda.Simple[Json, Json]:
-      type R = Unit
-      override def layer                                     = ZLayer.succeed(())
-      override def apply(event: Json, ctx: Context, init: R) =
-        for
-          first  <- ctx.remainingTime
-          second <- ctx.remainingTime
-          _      <- ZIO.attempt {
-            assertEquals(first, Duration.fromMillis(9999))
-            assertEquals(second, Duration.fromMillis(9998))
-            assertEquals(ctx.functionName, "function")
-            assertEquals(ctx.functionVersion, "42")
-            assertEquals(ctx.invokedFunctionArn, "arn")
-            assertEquals(ctx.memoryLimitInMB, 512)
-            assertEquals(ctx.logGroupName, "group")
-            assertEquals(ctx.logStreamName, "stream")
-            assertEquals(ctx.identity, None)
-            assertEquals(ctx.clientContext, None)
-          }
-        yield Some(event)
-    assertEquals(invoke(lambda, """{ "a": 1 }""", context), """{"a":1}""")
-  }
-
-  test(
-    "Cognito and mobile context retain valid custom JSON and ignore malformed values"
-  ) {
-    val ctx = Context.fromJava(new TestContext:
-      override def getIdentity() = new aws.CognitoIdentity:
-        override def getIdentityId()     = "id"
-        override def getIdentityPoolId() = "pool"
-      override def getClientContext() = new aws.ClientContext:
-        override def getClient() = new aws.Client:
-          override def getInstallationId() = "installation"
-          override def getAppTitle()       = "app"
-          override def getAppVersionName() = "version"
-          override def getAppVersionCode() = "code"
-          override def getAppPackageName() = "package"
-        override def getEnvironment() = java.util.Map.of(
-          "platformVersion",
-          "17",
-          "platform",
-          "ios",
-          "make",
-          "make",
-          "model",
-          "model",
-          "locale",
-          "fr"
-        )
-        override def getCustom() =
-          java.util.Map.of("key", "[1,true]", "bad", "{"))
-    assertEquals(ctx.identity, Some(CognitoIdentity("id", "pool")))
-    val mobile = ctx.clientContext.get
-    assertEquals(
-      mobile.client,
-      ClientContextClient("installation", "app", "version", "code", "package")
-    )
-    assertEquals(
-      mobile.env,
-      ClientContextEnv("17", "ios", "make", "model", "fr")
-    )
-    assertEquals(mobile.custom.toJson.noSpaces, """{"key":[1,true]}""")
-  }
+  ) @@ TestAspect.blocking
 end ZIOLambdaSuite
