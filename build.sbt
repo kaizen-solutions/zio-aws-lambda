@@ -1,10 +1,49 @@
-val scala3Version = "3.9.0"
+inThisBuild(
+  Seq(
+    scalaVersion     := "3.9.0",
+    versionScheme    := Some("early-semver"),
+    organization     := "io.kaizen-solutions",
+    organizationName := "kaizen-solutions",
+    homepage         := Some(uri("https://github.com/kaizen-solutions/zio-aws-lambda")),
+    licenses         := List("MIT" -> uri("https://opensource.org/licenses/MIT")),
+    developers       := List(
+      Developer(
+        "calvinlfer",
+        "Calvin Fernandes",
+        "cal@kaizen-solutions.io",
+        uri("https://www.kaizen-solutions.io")
+      )
+    ),
+    githubWorkflowJavaVersions       := List(JavaSpec.temurin("21"), JavaSpec.temurin("25")),
+    githubWorkflowPublishJavaVersion := JavaSpec.temurin("21"),
+    // ci-release runs clean before publishing, so there's no need to transfer build outputs.
+    githubWorkflowArtifactUpload := false,
+    githubWorkflowIncludeClean   := false,
+    githubWorkflowTargetTags ++= Seq("v*"),
+    githubWorkflowPublishTargetBranches := Seq(
+      RefPredicate.StartsWith(Ref.Tag("v")),
+      RefPredicate.Equals(Ref.Branch("main"))
+    ),
+    githubWorkflowPublish := Seq(
+      WorkflowStep.Sbt(
+        commands = List("ci-release"),
+        name = Some("Publish project"),
+        env = Map(
+          "PGP_PASSPHRASE"    -> "${{ secrets.PGP_PASSPHRASE }}",
+          "PGP_SECRET"        -> "${{ secrets.PGP_SECRET }}",
+          "SONATYPE_PASSWORD" -> "${{ secrets.SONATYPE_PASSWORD }}",
+          "SONATYPE_USERNAME" -> "${{ secrets.SONATYPE_USERNAME }}"
+        )
+      )
+    )
+  )
+)
 
 lazy val root = project
   .in(file("."))
   .settings(
-    name         := "zio-aws-lambda",
-    scalaVersion := scala3Version,
+    name        := "zio-aws-lambda",
+    description := "Write AWS Lambda handlers in Scala 3 with ZIO.",
     libraryDependencies ++= {
       val zioV = "2.1.28"
       Seq(

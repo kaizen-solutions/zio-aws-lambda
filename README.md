@@ -1,6 +1,6 @@
 # zio-aws-lambda
 
-Write AWS Lambda handlers in Scala 3 with ZIO.
+Write AWS Lambda functions in Scala 3 with ZIO.
 Based on [Feral's JVM Platform](https://github.com/typelevel/feral).
 
 ## Write a handler
