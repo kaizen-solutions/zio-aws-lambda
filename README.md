@@ -1,7 +1,7 @@
 # zio-aws-lambda
 
 Write AWS Lambda functions in Scala 3 with ZIO.
-Based on [Feral's JVM Platform](https://github.com/typelevel/feral).
+Based on [Feral's JVM Platform](https://github.com/typelevel/feral) which uses the [AWS Lambda Java Runtime](https://docs.aws.amazon.com/lambda/latest/dg/lambda-java.html).
 
 ```scala
 libraryDependencies += "io.kaizen-solutions" %% "zio-aws-lambda" % "<see Github release for latest version>"
