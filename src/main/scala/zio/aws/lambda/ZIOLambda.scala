@@ -10,8 +10,6 @@ import java.io.{InputStream, OutputStream}
 import java.util.concurrent.TimeoutException
 import scala.util.control.NonFatal
 
-final case class Invocation[+Event](event: Event, context: Context)
-
 abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStreamHandler:
 
   type R
@@ -19,11 +17,11 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
   /** Use `def` because a subclass `val` is still null during base construction. */
   def layer: TaskLayer[R]
 
+  def apply(event: Event, context: Context): RIO[R & Scope, Option[Result]]
+
   def beforeCheckpoint: RIO[R & Scope, Unit] = ZIO.unit
 
   def afterRestore: RIO[R & Scope, Unit] = ZIO.unit
-
-  def handler(invocation: Invocation[Event]): RIO[R & Scope, Option[Result]]
 
   private lazy val deferredRuntime = Unsafe.unsafely(Runtime.unsafe.fromLayer(layer))
 
@@ -70,20 +68,10 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
     if remaining <= 0 then throw timedOut
 
     val run = ZIO
-      .scoped[R](handler(Invocation(event, Context.fromJava(runtimeContext))))
+      .scoped[R](apply(event, Context.fromJava(runtimeContext)))
       .timeoutFail(timedOut)(Duration.fromMillis(remaining))
 
     Unsafe.unsafely(runtime.unsafe.run(run).getOrThrow()).foreach { value =>
       LambdaJson.write(value.asJson, output)
     }
 end ZIOLambda
-
-object ZIOLambda:
-
-  trait Simple[Event, Result] extends ZIOLambda[Event, Result]:
-    type R: Tag
-
-    def apply(event: Event, context: Context, dependencies: R): RIO[Scope, Option[Result]]
-
-    final def handler(invocation: Invocation[Event]): RIO[R & Scope, Option[Result]] =
-      ZIO.serviceWithZIO[R](apply(invocation.event, invocation.context, _))

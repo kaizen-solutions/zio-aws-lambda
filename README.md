@@ -19,16 +19,16 @@ import zio.aws.lambda.{Context, ZIOLambda}
 final case class Greeting(name: String) derives Decoder
 final case class Response(message: String, requestId: String) derives Encoder.AsObject
 
-final class GreetingLambda extends ZIOLambda.Simple[Greeting, Response]:
+final class GreetingLambda extends ZIOLambda[Greeting, Response]:
   type R = Unit
   override def layer = ZLayer.succeed(())
 
-  override def apply(event: Greeting, context: Context, init: R) =
+  override def apply(event: Greeting, context: Context) =
     ZIO.some(Response(s"Hello, ${event.name}", context.awsRequestId))
 ```
 
 - Define `layer` with `def` to initialize shared dependencies once per handler instance.
-- Return `ZIO.none` to skip the response.
+- Declare services in `R` (e.g. `Database & Cache`). In `apply`, use `ZIO.service[Database]` or call effects that require those services directly.
 - For [SnapStart](https://docs.aws.amazon.com/lambda/latest/dg/snapstart-activate.html), override `beforeCheckpoint` or `afterRestore` as needed.
 
 ## Performance

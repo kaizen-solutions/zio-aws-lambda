@@ -15,12 +15,12 @@ import java.util.concurrent.TimeoutException
 final case class Greeting(name: String) derives Decoder
 final case class Response(message: String, requestId: String) derives Encoder.AsObject
 
-final class GreetingLambda extends ZIOLambda.Simple[Greeting, Response]:
+final class GreetingLambda extends ZIOLambda[Greeting, Response]:
   type R = Unit
 
-  override val layer = ZLayer.succeed(())
+  override def layer = ZLayer.succeed(())
 
-  override def apply(event: Greeting, context: Context, init: R) =
+  override def apply(event: Greeting, context: Context) =
     ZIO.some(Response(s"Hello, ${event.name}", context.awsRequestId))
 
 object ZIOLambdaSuite extends ZIOSpecDefault:
@@ -70,8 +70,8 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
     ) {
       val lambda = new ZIOLambda[Json, Json]:
         type R = Unit
-        override def layer                                 = ZLayer.succeed(())
-        override def handler(invocation: Invocation[Json]) = ZIO.some(invocation.event)
+        override def layer                                = ZLayer.succeed(())
+        override def apply(event: Json, context: Context) = ZIO.some(event)
 
       val json =
         """{"values":[null,9223372036854775808,1.23456789012345678901234567890123456789]}"""
@@ -115,12 +115,12 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
         type R = AtomicInteger
         override def layer = sharedLayer
 
-        override def handler(invocation: Invocation[String]) =
+        override def apply(event: String, context: Context) =
           for
             counter <- ZIO.service[AtomicInteger]
             _       <- ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit)
             count   <- ZIO.succeed(counter.incrementAndGet())
-          yield Option(s"${invocation.event}-$count")
+          yield Option(s"$event-$count")
 
       val atStartup  = acquired.get()
       val first      = invoke(lambda, "\"a\"")
@@ -153,8 +153,8 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
 
             override def layer = failingLayer
 
-            override def handler(invocation: Invocation[String]) =
-              ZIO.some(invocation.event)
+            override def apply(event: String, context: Context) =
+              ZIO.some(event)
         }
         .flip
         .map { failure =>
@@ -165,60 +165,40 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
           )
         }
     },
-    test(
-      "Simple builds its layer once during startup and passes the service to every invocation"
-    ) {
-      val acquired = new AtomicInteger()
-      val released = new AtomicInteger()
-      val lambda   = new ZIOLambda.Simple[String, String]:
-        type R = AtomicInteger
+    test("apply can compose effects that require multiple services") {
+      val lambda = new ZIOLambda[String, String]:
+        type R = String & Ref[Int]
+        override def layer = ZLayer.succeed("hello") ++ ZLayer.fromZIO(Ref.make(0))
 
-        override def layer = ZLayer.scoped {
-          ZIO.acquireRelease(ZIO.succeed {
-            acquired.incrementAndGet()
-            new AtomicInteger()
-          })(_ => ZIO.succeed(released.incrementAndGet()).unit)
-        }
-        override def apply(event: String, context: Context, init: R) =
-          ZIO.some(s"$event-${init.incrementAndGet()}")
-      val atStartup = acquired.get()
-      val first     = invoke(lambda, "\"a\"")
-      val second    = invoke(lambda, "\"b\"")
-      assertTrue(
-        atStartup == 1,
-        first == "\"a-1\"",
-        second == "\"b-2\"",
-        acquired.get() == 1,
-        released.get() == 0
-      )
+        override def apply(event: String, context: Context) =
+          for
+            greeting <- ZIO.service[String]
+            count    <- ZIO.serviceWithZIO[Ref[Int]](_.updateAndGet(_ + 1))
+          yield Some(s"$greeting $event #$count")
+
+      val first  = invoke(lambda, "\"Ada\"")
+      val second = invoke(lambda, "\"Bo\"")
+      assertTrue(first == "\"hello Ada #1\"", second == "\"hello Bo #2\"")
     },
-    test(
-      "a val layer falls back to building on the first invocation, as in Feral"
-    ) {
+    test("a val layer builds once per handler on its first invocation") {
       val acquired = new AtomicInteger()
-      def counter  = ZIO.succeed {
-        acquired.incrementAndGet()
-        new AtomicInteger()
-      }
-      val (full, fullWarning) = withStderr(new ZIOLambda[String, String]:
+      class CounterLambda extends ZIOLambda[String, String]:
         type R = AtomicInteger
-        override val layer                                   = ZLayer.fromZIO(counter)
-        override def handler(invocation: Invocation[String]) =
-          ZIO.serviceWith[AtomicInteger](count =>
-            Some(s"${invocation.event}-${count.incrementAndGet()}")
-          ))
-      val (simple, simpleWarning) = withStderr(new ZIOLambda.Simple[String, String]:
-        type R = AtomicInteger
-        override val layer                                           = ZLayer.fromZIO(counter)
-        override def apply(event: String, context: Context, init: R) =
-          ZIO.some(s"$event-${init.incrementAndGet()}"))
-      val atStartup = acquired.get()
-      val first     = invoke(full, "\"a\"")
-      val second    = invoke(simple, "\"b\"")
-      val third     = invoke(full, "\"c\"")
+        override val layer = ZLayer.fromZIO(ZIO.succeed {
+          acquired.incrementAndGet()
+          new AtomicInteger()
+        })
+        override def apply(event: String, context: Context) =
+          ZIO.serviceWith[R](count => Some(s"$event-${count.incrementAndGet()}"))
+
+      val (lambda, warning) = withStderr(new CounterLambda)
+      val (other, _)        = withStderr(new CounterLambda)
+      val atStartup         = acquired.get()
+      val first             = invoke(lambda, "\"a\"")
+      val second            = invoke(other, "\"b\"")
+      val third             = invoke(lambda, "\"c\"")
       assertTrue(
-        fullWarning.contains("try replacing any `val`s"),
-        simpleWarning.contains("try replacing any `val`s"),
+        warning.contains("try replacing any `val`s"),
         atStartup == 0,
         first == "\"a-1\"",
         second == "\"b-1\"",
@@ -227,7 +207,7 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       )
     },
     test("CRaC hooks share the handler's services and close a fresh scope per callback") {
-      val lambda = new ZIOLambda.Simple[String, String]:
+      val lambda = new ZIOLambda[String, String]:
         type R = Ref[String]
         override def layer = ZLayer.fromZIO(Ref.make(""))
 
@@ -236,9 +216,12 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
             log.update(_ + name) *> ZIO.addFinalizer(log.update(_ + "!")).unit
           }
 
-        override def beforeCheckpoint                               = record("checkpoint")
-        override def afterRestore                                   = record("restore")
-        override def apply(event: String, context: Context, log: R) = log.get.asSome
+        override def beforeCheckpoint = record("checkpoint")
+        override def afterRestore     = record("restore")
+
+        override def apply(event: String, context: Context) =
+          ZIO.serviceWithZIO[R]: log =>
+            log.get.asSome
 
       val context = crac.Core.getGlobalContext()
       val initial = invoke(lambda, "\"a\"")
@@ -259,7 +242,7 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       val lambda   = new ZIOLambda[String, String]:
         type R = Int
         override val layer = ZLayer.fromZIO(ZIO.succeed(acquired.incrementAndGet()))
-        override def handler(invocation: Invocation[String]) =
+        override def apply(event: String, context: Context) =
           ZIO.serviceWith[Int](n => Some(n.toString))
 
       val startup = acquired.get()
@@ -279,9 +262,9 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
         override def layer                 = ZLayer.succeed(())
         private def fail(error: Throwable) =
           ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit) *> ZIO.fail(error)
-        override def beforeCheckpoint                        = fail(checkpointError)
-        override def afterRestore                            = fail(restoreError)
-        override def handler(invocation: Invocation[String]) = ZIO.none
+        override def beforeCheckpoint                       = fail(checkpointError)
+        override def afterRestore                           = fail(restoreError)
+        override def apply(event: String, context: Context) = ZIO.none
 
       val context = crac.Core.getGlobalContext()
       for
@@ -315,13 +298,14 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       "failure and None both finalize request resources and leave the handler usable"
     ) {
       val finalized = new AtomicInteger()
-      val lambda    = new ZIOLambda.Simple[Boolean, Json]:
+      val lambda    = new ZIOLambda[Boolean, Json]:
         type R = Unit
-        override def layer                                            = ZLayer.succeed(())
-        override def apply(event: Boolean, context: Context, init: R) =
+        override def layer                                   = ZLayer.succeed(())
+        override def apply(event: Boolean, context: Context) =
           ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit) *>
             (if event then ZIO.fail(new IllegalArgumentException("bad event"))
              else ZIO.none)
+
       for
         failure <- ZIO.attempt(invoke(lambda, "true")).flip
         afterFailure = finalized.get()
@@ -338,13 +322,12 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       "deadline interrupts the invocation, closes its scope and fails with no response"
     ) {
       val finalized = new AtomicInteger()
-      val lambda    = new ZIOLambda.Simple[Unit, Unit]:
+      val lambda    = new ZIOLambda[Unit, Unit]:
         type R = Unit
         override def layer = ZLayer.succeed(())
         override def apply(
             event: Unit,
-            context: Context,
-            init: R
+            context: Context
         ): ZIO[Scope, Throwable, Option[Unit]] =
           ZIO.addFinalizer(
             ZIO.succeed(finalized.incrementAndGet()).unit
@@ -374,10 +357,10 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       val context = new TestContext:
         override def getRemainingTimeInMillis() = budget.getAndDecrement()
       Ref.make(assertNever("handler was not invoked")).flatMap { checks =>
-        val lambda = new ZIOLambda.Simple[Json, Json]:
+        val lambda = new ZIOLambda[Json, Json]:
           type R = Unit
-          override def layer                                     = ZLayer.succeed(())
-          override def apply(event: Json, ctx: Context, init: R) =
+          override def layer                            = ZLayer.succeed(())
+          override def apply(event: Json, ctx: Context) =
             for
               first  <- ctx.remainingTime
               second <- ctx.remainingTime
