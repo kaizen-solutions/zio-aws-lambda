@@ -12,25 +12,18 @@ import scala.util.control.NonFatal
 
 final case class Invocation[+Event](event: Event, context: Context)
 
-/** Builds `layer` once per instance, during Lambda's init phase, and gives each invocation a fresh
-  * `Scope`. ZIO's shutdown hook releases the layer when the JVM exits cleanly.
-  */
 abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStreamHandler:
 
   type R
 
-  /** Define this with `def`. A subclass `val` is still `null` while this constructor runs, which
-    * delays building the layer until the first checkpoint or invocation.
-    */
+  /** Use `def` because a subclass `val` is still null during base construction. */
   def layer: TaskLayer[R]
 
-  /** Runs in a fresh scope before CRaC takes a snapshot. Failure aborts the checkpoint. */
   def beforeCheckpoint: RIO[R & Scope, Unit] = ZIO.unit
 
-  /** Runs in a fresh scope after each CRaC restore. Failure propagates to the runtime. */
   def afterRestore: RIO[R & Scope, Unit] = ZIO.unit
 
-  def handler(invocation: Invocation[Event]): ZIO[R & Scope, Throwable, Option[Result]]
+  def handler(invocation: Invocation[Event]): RIO[R & Scope, Option[Result]]
 
   private lazy val deferredRuntime = Unsafe.unsafely(Runtime.unsafe.fromLayer(layer))
 
@@ -38,7 +31,7 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
     val eager =
       try layer
       catch case NonFatal(_) => null
-    if eager ne null then Some(Unsafe.unsafely(Runtime.unsafe.fromLayer(eager)))
+    if eager ne null then Option(Unsafe.unsafely(Runtime.unsafe.fromLayer(eager)))
     else
       val name = getClass().getSimpleName()
       java.lang.System.err.println(
@@ -48,9 +41,9 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
       )
       None
 
-  private def runtime = eagerRuntime.getOrElse(deferredRuntime)
+  private def runtime: Runtime[R] = eagerRuntime.getOrElse(deferredRuntime)
 
-  // CRaC keeps only a weak reference. Retain the adapter for the handler's lifetime.
+  // CRaC holds only a weak reference to registered resources.
   private[lambda] final val cracResource: crac.Resource = new crac.Resource:
     inline private def runHook(hook: RIO[R & Scope, Unit]): Unit =
       Unsafe.unsafely(runtime.unsafe.run(ZIO.scoped[R](hook)).getOrThrow())

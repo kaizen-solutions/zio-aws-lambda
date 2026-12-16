@@ -64,12 +64,18 @@ object Context:
 
   private def fromClientContext(context: aws.ClientContext): ClientContext =
     val client = Option(context.getClient())
-    val env    = Option(context.getEnvironment())
+
+    val env = Option(context.getEnvironment())
       .fold(Map.empty[String, String])(_.asScala.toMap)
+
     val custom =
-      Option(context.getCustom()).iterator.flatMap(_.asScala).flatMap { case (key, value) =>
-        Option(value).flatMap(LambdaJson.parseCustom).map(key -> _)
-      }
+      Option(context.getCustom()).iterator
+        .flatMap(_.asScala)
+        .flatMap: (key, value) =>
+          Option(value)
+            .flatMap(LambdaJson.parseAsJson)
+            .map(key -> _)
+
     ClientContext(
       ClientContextClient(
         client.fold("")(_.getInstallationId()),
@@ -87,4 +93,5 @@ object Context:
       ),
       JsonObject.fromIterable(custom.toList)
     )
+  end fromClientContext
 end Context
