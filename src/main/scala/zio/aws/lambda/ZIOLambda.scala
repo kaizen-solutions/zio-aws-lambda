@@ -3,6 +3,7 @@ package zio.aws.lambda
 import com.amazonaws.services.lambda.runtime as aws
 import io.circe.*
 import io.circe.syntax.*
+import org.crac
 import zio.*
 
 import java.io.{FilterInputStream, InputStream, OutputStream, OutputStreamWriter}
@@ -20,10 +21,16 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
 
   type R
 
-  /** Define this with `def`, not `val`. A subclass `val` is still `null` while this constructor
-    * runs, which delays building the layer until the first invocation.
+  /** Define this with `def`. A subclass `val` is still `null` while this constructor runs, which
+    * delays building the layer until the first checkpoint or invocation.
     */
   def layer: TaskLayer[R]
+
+  /** Runs in a fresh scope before CRaC takes a snapshot. Failure aborts the checkpoint. */
+  def beforeCheckpoint: RIO[R & Scope, Unit] = ZIO.unit
+
+  /** Runs in a fresh scope after each CRaC restore. Failure propagates to the runtime. */
+  def afterRestore: RIO[R & Scope, Unit] = ZIO.unit
 
   def handler(invocation: Invocation[Event]): ZIO[R & Scope, Throwable, Option[Result]]
 
@@ -38,12 +45,25 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
       val name = getClass().getSimpleName()
       java.lang.System.err.println(
         s"""|There was an error initializing `$name` during startup.
-            |Falling back to initialize-during-first-invocation strategy.
+            |Deferring initialization until the first checkpoint or invocation.
             |To fix, try replacing any `val`s in `$name` with `def`s.""".stripMargin
       )
       None
 
   private def runtime = eagerRuntime.getOrElse(deferredRuntime)
+
+  // CRaC keeps only a weak reference. Retain the adapter for the handler's lifetime.
+  private[lambda] final val cracResource: crac.Resource = new crac.Resource:
+    inline private def runHook(hook: RIO[R & Scope, Unit]): Unit =
+      Unsafe.unsafely(runtime.unsafe.run(ZIO.scoped[R](hook)).getOrThrow())
+
+    override def beforeCheckpoint(context: crac.Context[? <: crac.Resource]): Unit =
+      runHook(ZIOLambda.this.beforeCheckpoint)
+
+    override def afterRestore(context: crac.Context[? <: crac.Resource]): Unit =
+      runHook(ZIOLambda.this.afterRestore)
+
+  crac.Core.getGlobalContext().register(cracResource)
 
   final override def handleRequest(
       input: InputStream,

@@ -12,6 +12,7 @@ lazy val root = project
         "dev.zio"      %% "zio-test"             % zioV % Test,
         "dev.zio"      %% "zio-test-sbt"         % zioV % Test,
         "com.amazonaws" % "aws-lambda-java-core" % "1.4.1",
+        "org.crac"      % "crac"                 % "1.5.0",
         "io.circe"     %% "circe-jawn"           % "0.14.17"
       )
     },

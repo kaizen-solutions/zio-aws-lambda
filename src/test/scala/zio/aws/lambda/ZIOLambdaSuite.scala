@@ -2,6 +2,7 @@ package zio.aws.lambda
 
 import com.amazonaws.services.lambda.runtime as aws
 import io.circe.*
+import org.crac
 import zio.{Duration, FiberFailure, Ref, Scope, ZIO, ZLayer}
 import zio.test.*
 import zio.test.Assertion.{containsString, hasMessage, isSubtype, throws, throwsA}
@@ -211,6 +212,75 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
         second == "\"b-1\"",
         third == "\"c-2\"",
         acquired.get() == 2
+      )
+    },
+    test("CRaC hooks share the handler's services and close a fresh scope per callback") {
+      val lambda = new ZIOLambda.Simple[String, String]:
+        type R = Ref[String]
+        override def layer = ZLayer.fromZIO(Ref.make(""))
+
+        private def record(name: String) =
+          ZIO.serviceWithZIO[R] { log =>
+            log.update(_ + name) *> ZIO.addFinalizer(log.update(_ + "!")).unit
+          }
+
+        override def beforeCheckpoint                               = record("checkpoint")
+        override def afterRestore                                   = record("restore")
+        override def apply(event: String, context: Context, log: R) = log.get.asSome
+
+      val context = crac.Core.getGlobalContext()
+      val initial = invoke(lambda, "\"a\"")
+      lambda.cracResource.beforeCheckpoint(context)
+      lambda.cracResource.afterRestore(context)
+      val restored = invoke(lambda, "\"b\"")
+      lambda.cracResource.afterRestore(context)
+      val again = invoke(lambda, "\"c\"")
+
+      assertTrue(
+        initial == "\"\"",
+        restored == "\"checkpoint!restore!\"",
+        again == "\"checkpoint!restore!restore!\""
+      )
+    },
+    test("the default checkpoint hook builds a deferred layer once before the first request") {
+      val acquired = new AtomicInteger()
+      val lambda   = new ZIOLambda[String, String]:
+        type R = Int
+        override val layer = ZLayer.fromZIO(ZIO.succeed(acquired.incrementAndGet()))
+        override def handler(invocation: Invocation[String]) =
+          ZIO.serviceWith[Int](n => Some(n.toString))
+
+      val startup = acquired.get()
+      val context = crac.Core.getGlobalContext()
+      lambda.cracResource.beforeCheckpoint(context)
+      val checkpoint = acquired.get()
+      lambda.cracResource.afterRestore(context)
+      val response = invoke(lambda, "\"a\"")
+      assertTrue(startup == 0, checkpoint == 1, acquired.get() == 1, response == "\"1\"")
+    },
+    test("CRaC receives hook failures after finalizers run") {
+      val finalized       = new AtomicInteger()
+      val checkpointError = new IllegalStateException("checkpoint failed")
+      val restoreError    = new IllegalStateException("restore failed")
+      val lambda          = new ZIOLambda[String, String]:
+        type R = Unit
+        override def layer                 = ZLayer.succeed(())
+        private def fail(error: Throwable) =
+          ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit) *> ZIO.fail(error)
+        override def beforeCheckpoint                        = fail(checkpointError)
+        override def afterRestore                            = fail(restoreError)
+        override def handler(invocation: Invocation[String]) = ZIO.none
+
+      val context = crac.Core.getGlobalContext()
+      for
+        checkpoint <- ZIO.attempt(lambda.cracResource.beforeCheckpoint(context)).flip
+        afterCheckpoint = finalized.get()
+        restore <- ZIO.attempt(lambda.cracResource.afterRestore(context)).flip
+      yield assertTrue(
+        checkpoint == checkpointError,
+        afterCheckpoint == 1,
+        restore == restoreError,
+        finalized.get() == 2
       )
     },
     test(
