@@ -66,6 +66,18 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       assertTrue(response == """{"message":"Hello, Zoë 🌍","requestId":"req-1"}""")
     },
     test(
+      "Circe JSON round-trips nulls, large integers and high-precision decimals"
+    ) {
+      val lambda = new ZIOLambda[Json, Json]:
+        type R = Unit
+        override def layer                                 = ZLayer.succeed(())
+        override def handler(invocation: Invocation[Json]) = ZIO.some(invocation.event)
+
+      val json =
+        """{"values":[null,9223372036854775808,1.23456789012345678901234567890123456789]}"""
+      assertTrue(invoke(lambda, json) == json, invoke(lambda, "null") == "null")
+    },
+    test(
       "streams a large event, flushes the response and leaves both AWS streams open"
     ) {
       val name  = "abc" * 100000
@@ -291,6 +303,13 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       assert(invoke(lambda, """{"name":1}"""))(
         throws(isSubtype[DecodingFailure](hasMessage(containsString("name"))))
       )
+    },
+    test(
+      "trailing JSON fails without dumping the request in the error message"
+    ) {
+      ZIO.attempt(invoke(new GreetingLambda(), """{"name":"private"} {}""")).flip.map { error =>
+        assertTrue(error.isInstanceOf[ParsingFailure], !error.getMessage.contains("private"))
+      }
     },
     test(
       "failure and None both finalize request resources and leave the handler usable"

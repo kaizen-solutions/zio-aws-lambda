@@ -1,6 +1,6 @@
 # zio-aws-lambda
 
-Scala 3 port of [Feral's JVM Lambda handler](https://github.com/typelevel/feral/tree/682914dae5bac4956b967262dbb9dd21b3c7d02f/lambda/jvm/src/main/scala/feral/lambda). Implements AWS `RequestStreamHandler` with ZIO 2 and Circe.
+Scala 3 port of [Feral's JVM Lambda handler](https://github.com/typelevel/feral/tree/682914dae5bac4956b967262dbb9dd21b3c7d02f/lambda/jvm/src/main/scala/feral/lambda). Implements AWS `RequestStreamHandler` with ZIO 2 and Circe. `jsoniter-scala-circe` reads and writes Circe JSON directly on the AWS streams.
 
 ## Write a handler
 
@@ -25,6 +25,8 @@ final class GreetingLambda extends ZIOLambda.Simple[Greeting, Response]:
 ```
 
 The event needs a Circe `Decoder` and the result an `Encoder`. In Scala 3, `derives` generates both. An input of `{"name":"Ada"}` produces `{"message":"Hello, Ada","requestId":"…"}`. Return `ZIO.none` to write no response. Decode errors and handler failures propagate to the AWS caller.
+
+The jsoniter-scala adapter limits JSON nesting to 128 levels on input and output. Its default digit and scale limits apply when parsing numbers. Malformed requests raise Circe `ParsingFailure`, while valid JSON that fails the event decoder raises `DecodingFailure`.
 
 ## Share resources across invocations
 

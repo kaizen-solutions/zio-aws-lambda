@@ -6,9 +6,7 @@ import io.circe.syntax.*
 import org.crac
 import zio.*
 
-import java.io.{FilterInputStream, InputStream, OutputStream, OutputStreamWriter}
-import java.nio.channels.Channels
-import java.nio.charset.StandardCharsets.UTF_8
+import java.io.{InputStream, OutputStream}
 import java.util.concurrent.TimeoutException
 import scala.util.control.NonFatal
 
@@ -70,11 +68,7 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
       output: OutputStream,
       runtimeContext: aws.Context
   ): Unit =
-    // Jawn closes its channel. Lambda owns the underlying stream.
-    val channel = Channels.newChannel(new FilterInputStream(input):
-      override def close(): Unit = ())
-
-    val event     = jawn.decodeChannel[Event](channel).fold(throw _, identity)
+    val event     = LambdaJson.read(input).as[Event].fold(throw _, identity)
     val remaining = runtimeContext.getRemainingTimeInMillis().toLong
 
     def timedOut =
@@ -87,9 +81,7 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
       .timeoutFail(timedOut)(Duration.fromMillis(remaining))
 
     Unsafe.unsafely(runtime.unsafe.run(run).getOrThrow()).foreach { value =>
-      val writer = new OutputStreamWriter(output, UTF_8)
-      Printer.noSpaces.unsafePrintToAppendable(value.asJson, writer)
-      writer.flush()
+      LambdaJson.write(value.asJson, output)
     }
 end ZIOLambda
 

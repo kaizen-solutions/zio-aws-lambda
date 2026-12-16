@@ -1,12 +1,7 @@
-/*
- * Copyright 2021 Typelevel
- * SPDX-License-Identifier: Apache-2.0
- * Adapted from Feral's Context and ContextPlatform for ZIO.
- */
 package zio.aws.lambda
 
 import com.amazonaws.services.lambda.runtime as aws
-import io.circe.{jawn, JsonObject}
+import io.circe.JsonObject
 import zio.{Duration, UIO, ZIO}
 
 import scala.jdk.CollectionConverters.*
@@ -73,7 +68,7 @@ object Context:
       .fold(Map.empty[String, String])(_.asScala.toMap)
     val custom =
       Option(context.getCustom()).iterator.flatMap(_.asScala).flatMap { case (key, value) =>
-        Option(value).flatMap(jawn.parse(_).toOption).map(key -> _)
+        Option(value).flatMap(LambdaJson.parseCustom).map(key -> _)
       }
     ClientContext(
       ClientContextClient(
