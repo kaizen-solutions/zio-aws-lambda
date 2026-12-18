@@ -2,9 +2,16 @@ package zio.aws.lambda
 
 import com.github.plokhotnyuk.jsoniter_scala.circe.JsoniterScalaCodec.jsonC3c
 import com.github.plokhotnyuk.jsoniter_scala.core.*
-import io.circe.{Json, ParsingFailure}
+import io.circe.{Json, JsonObject, ParsingFailure}
 
 import java.io.{InputStream, OutputStream}
+
+extension (context: ClientContext)
+  /** Decode custom client data, ignoring values that are not valid JSON. */
+  def custom: JsonObject =
+    JsonObject.fromIterable(context.rawCustom.iterator.flatMap { (key, value) =>
+      LambdaJson.parseAsJson(value).map(key -> _)
+    }.toList)
 
 private[lambda] object LambdaJson:
   private val config = ReaderConfig.withAppendHexDumpToParseException(false)

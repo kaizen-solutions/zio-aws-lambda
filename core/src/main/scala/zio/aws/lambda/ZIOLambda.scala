@@ -1,8 +1,6 @@
 package zio.aws.lambda
 
 import com.amazonaws.services.lambda.runtime as aws
-import io.circe.*
-import io.circe.syntax.*
 import org.crac
 import zio.*
 
@@ -10,14 +8,19 @@ import java.io.{InputStream, OutputStream}
 import java.util.concurrent.TimeoutException
 import scala.util.control.NonFatal
 
-abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStreamHandler:
+abstract class ZIOLambda extends aws.RequestStreamHandler:
 
   type R
 
-  /** Use `def` because a subclass `val` is still null during base construction. */
+  // Use `def` because a subclass `val` is still null during base construction.
   def layer: TaskLayer[R]
 
-  def apply(event: Event, context: Context): RIO[R & Scope, Option[Result]]
+  // The implementor of this function is responsible for the lifecycle of the InputStream and OutputStream
+  def apply(
+      input: InputStream,
+      output: OutputStream,
+      context: Context
+  ): RIO[R & Scope, Unit]
 
   def beforeCheckpoint: RIO[R & Scope, Unit] = ZIO.unit
 
@@ -59,19 +62,19 @@ abstract class ZIOLambda[Event: Decoder, Result: Encoder] extends aws.RequestStr
       output: OutputStream,
       runtimeContext: aws.Context
   ): Unit =
-    val event     = LambdaJson.read(input).as[Event].fold(throw _, identity)
     val remaining = runtimeContext.getRemainingTimeInMillis().toLong
 
-    def timedOut =
-      new TimeoutException(s"Invocation timed out after ${remaining}ms")
+    def timedOut = new TimeoutException(s"Invocation timed out after ${remaining}ms")
 
     if remaining <= 0 then throw timedOut
+    else
+      val effect =
+        ZIO.scoped:
+          apply(input, output, Context.fromJava(runtimeContext))
+            .timeoutFail(timedOut)(Duration.fromMillis(remaining))
 
-    val run = ZIO
-      .scoped[R](apply(event, Context.fromJava(runtimeContext)))
-      .timeoutFail(timedOut)(Duration.fromMillis(remaining))
-
-    Unsafe.unsafely(runtime.unsafe.run(run).getOrThrow()).foreach { value =>
-      LambdaJson.write(value.asJson, output)
-    }
+      Unsafe.unsafely:
+        runtime.unsafe
+          .run(effect)
+          .getOrThrow()
 end ZIOLambda

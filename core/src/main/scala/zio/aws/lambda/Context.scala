@@ -1,7 +1,6 @@
 package zio.aws.lambda
 
 import com.amazonaws.services.lambda.runtime as aws
-import io.circe.JsonObject
 import zio.{Duration, UIO, ZIO}
 
 import scala.jdk.CollectionConverters.*
@@ -24,7 +23,7 @@ final case class CognitoIdentity(identityId: String, identityPoolId: String)
 final case class ClientContext(
     client: ClientContextClient,
     env: ClientContextEnv,
-    custom: JsonObject
+    rawCustom: Map[String, String]
 )
 
 final case class ClientContextClient(
@@ -68,13 +67,8 @@ object Context:
     val env = Option(context.getEnvironment())
       .fold(Map.empty[String, String])(_.asScala.toMap)
 
-    val custom =
-      Option(context.getCustom()).iterator
-        .flatMap(_.asScala)
-        .flatMap: (key, value) =>
-          Option(value)
-            .flatMap(LambdaJson.parseAsJson)
-            .map(key -> _)
+    val custom = Option(context.getCustom())
+      .fold(Map.empty[String, String])(_.asScala.iterator.filter(_._2 != null).toMap)
 
     ClientContext(
       ClientContextClient(
@@ -91,7 +85,6 @@ object Context:
         env.getOrElse("model", ""),
         env.getOrElse("locale", "")
       ),
-      JsonObject.fromIterable(custom.toList)
+      custom
     )
-  end fromClientContext
 end Context
