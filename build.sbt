@@ -28,6 +28,10 @@ inThisBuild(
     githubWorkflowArtifactUpload := false,
     githubWorkflowIncludeClean   := false,
     githubWorkflowTargetTags ++= Seq("v*"),
+    githubWorkflowBuild := Seq(
+      WorkflowStep
+        .Sbt(List("test", "docs/mdoc"), name = Some("Build project and type-check documentation"))
+    ),
     githubWorkflowPublishTargetBranches := Seq(
       RefPredicate.StartsWith(Ref.Tag("v")),
       RefPredicate.Equals(Ref.Branch("main"))
