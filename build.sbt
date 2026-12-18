@@ -53,7 +53,7 @@ inThisBuild(
 
 lazy val root = project
   .in(file("."))
-  .aggregate(core, circe, jsoniterScala, docs)
+  .aggregate(core, zstreams, circe, jsoniterScala, docs)
   .settings(
     name           := "zio-aws-lambda",
     publish / skip := true
@@ -81,6 +81,16 @@ lazy val core = project
       "com.amazonaws" % "aws-lambda-java-core" % "1.4.1",
       "org.crac"      % "crac"                 % "1.5.0"
     )
+  )
+
+lazy val zstreams = project
+  .in(file("zstreams"))
+  .dependsOn(core % "compile->compile;test->test")
+  .settings(testSettings)
+  .settings(
+    name                             := "zio-aws-lambda-zstreams",
+    description                      := "ZIO Streams for AWS Lambda requests and responses.",
+    libraryDependencies += "dev.zio" %% "zio-streams" % zioV
   )
 
 lazy val circe = project
@@ -175,7 +185,7 @@ lazy val docs = project
     libraryDependencies +=
       "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-macros" % jsoniterScalaV
   )
-  .dependsOn(core, circe, jsoniterScala)
+  .dependsOn(core, zstreams, circe, jsoniterScala)
   .enablePlugins(MdocPlugin, LaikaPlugin)
 
 addCommandAlias("lint", "; scalafmtAll; scalafixAll")

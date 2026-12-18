@@ -5,11 +5,12 @@ Based on [Feral's JVM platform](https://github.com/typelevel/feral).
 
 ## Choose a module
 
-Add the module you need to `build.sbt`. Both JSON modules include core automatically.
+Add the module you need to `build.sbt`. The ZStreams and JSON modules include core automatically.
 
 | Use case                      | sbt artifact                                       | Handler                                 |
 | ----------------------------- | -------------------------------------------------- | --------------------------------------- |
 | Raw streams or custom formats | [`zio-aws-lambda-core`](#raw-streams)              | `ZIOLambda`                             |
+| ZIO byte streams              | [`zio-aws-lambda-zstreams`](#zstreams)             | `ZIOLambdaZStreams`                     |
 | Circe codecs                  | [`zio-aws-lambda-circe`](#circe)                   | `ZIOLambdaCirce[Event, Result]`         |
 | Jsoniter-scala codecs         | [`zio-aws-lambda-jsoniter-scala`](#jsoniter-scala) | `ZIOLambdaJsoniterScala[Event, Result]` |
 
@@ -37,6 +38,26 @@ final class EchoLambda extends ZIOLambda:
       input.transferTo(output)
       output.flush()
     }
+```
+
+## ZStreams
+
+```scala
+libraryDependencies += "io.kaizen-solutions" %% "zio-aws-lambda-zstreams" % "@VERSION@"
+```
+
+Implement `apply(context)` to return a `ZPipeline` that transforms request bytes into response bytes. The handler writes each response chunk as it arrives, flushes the output on success, and closes both Java streams when the invocation scope exits. Return `ZPipeline.take[Byte](0)` for an empty response.
+
+```scala mdoc:reset:silent
+import zio.ZLayer
+import zio.aws.lambda.{Context, ZIOLambdaZStreams}
+import zio.stream.ZPipeline
+
+final class EchoLambda extends ZIOLambdaZStreams:
+  type R = Unit
+  override def layer = ZLayer.succeed(())
+
+  override def apply(context: Context) = ZPipeline.identity[Byte]
 ```
 
 ## Circe
