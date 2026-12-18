@@ -7,11 +7,11 @@ Based on [Feral's JVM platform](https://github.com/typelevel/feral).
 
 Add the module you need to `build.sbt`. Both JSON modules include core automatically.
 
-| Use case                                                | sbt artifact                                       | Handler                                 |
-| ------------------------------------------------------- | -------------------------------------------------- | --------------------------------------- |
-| Raw streams or custom formats                           | [`zio-aws-lambda-core`](#raw-streams)              | `ZIOLambda`                             |
-| Existing Circe decoders and encoders                    | [`zio-aws-lambda-circe`](#circe)                   | `ZIOLambdaCirce[Event, Result]`         |
-| Direct JSON decoding and encoding with `JsonValueCodec` | [`zio-aws-lambda-jsoniter-scala`](#jsoniter-scala) | `ZIOLambdaJsoniterScala[Event, Result]` |
+| Use case                      | sbt artifact                                       | Handler                                 |
+| ----------------------------- | -------------------------------------------------- | --------------------------------------- |
+| Raw streams or custom formats | [`zio-aws-lambda-core`](#raw-streams)              | `ZIOLambda`                             |
+| Circe codecs                  | [`zio-aws-lambda-circe`](#circe)                   | `ZIOLambdaCirce[Event, Result]`         |
+| Jsoniter-scala codecs         | [`zio-aws-lambda-jsoniter-scala`](#jsoniter-scala) | `ZIOLambdaJsoniterScala[Event, Result]` |
 
 Replace `<version>` with the version from a [release](https://github.com/kaizen-solutions/zio-aws-lambda/releases) that includes these modules. To try this checkout before release, run `sbt publishLocal` in the repository root and use the snapshot version printed by sbt.
 
