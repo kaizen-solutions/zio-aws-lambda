@@ -1,54 +1,22 @@
 package zio.aws.lambda
 
 import com.amazonaws.services.lambda.runtime as aws
-import io.circe.*
 import org.crac
 import zio.{Duration, FiberFailure, Ref, Scope, ZIO, ZLayer}
 import zio.test.*
-import zio.test.Assertion.{containsString, hasMessage, isSubtype, throws, throwsA}
 
-import java.io.{ByteArrayInputStream, ByteArrayOutputStream, PrintStream}
+import java.io.{ByteArrayOutputStream, InputStream, OutputStream, PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.TimeoutException
 
-final case class Greeting(name: String) derives Decoder
-final case class Response(message: String, requestId: String) derives Encoder.AsObject
-
-final class GreetingLambda extends ZIOLambda[Greeting, Response]:
-  type R = Unit
-
-  override def layer = ZLayer.succeed(())
-
-  override def apply(event: Greeting, context: Context) =
-    ZIO.some(Response(s"Hello, ${event.name}", context.awsRequestId))
-
 object ZIOLambdaSuite extends ZIOSpecDefault:
-  private class TestContext extends aws.Context:
-    override def getAwsRequestId()                     = "req-1"
-    override def getLogGroupName()                     = "group"
-    override def getLogStreamName()                    = "stream"
-    override def getFunctionName()                     = "function"
-    override def getFunctionVersion()                  = "42"
-    override def getInvokedFunctionArn()               = "arn"
-    override def getMemoryLimitInMB()                  = 512
-    override def getIdentity(): aws.CognitoIdentity    = null
-    override def getClientContext(): aws.ClientContext = null
-    override def getRemainingTimeInMillis()            = 10000
-    override def getLogger(): aws.LambdaLogger         = null
+  import LambdaTestSupport.*
 
-  private def invoke(
-      lambda: aws.RequestStreamHandler,
-      json: String,
-      context: aws.Context = new TestContext,
-      output: ByteArrayOutputStream = new ByteArrayOutputStream()
-  ): String =
-    lambda.handleRequest(
-      new ByteArrayInputStream(json.getBytes(UTF_8)),
-      output,
-      context
-    )
-    output.toString(UTF_8)
+  private def read(input: InputStream) = ZIO.attempt(new String(input.readAllBytes(), UTF_8))
+
+  private def write(output: OutputStream, value: String) =
+    ZIO.attempt(output.write(value.getBytes(UTF_8)))
 
   private def withStderr[A](body: => A): (A, String) =
     val buffer   = new ByteArrayOutputStream()
@@ -58,47 +26,6 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
     finally System.setErr(original)
 
   override def spec = suite("ZIOLambda")(
-    test(
-      "AWS can instantiate the handler and the derived codecs handle UTF-8 events and results"
-    ) {
-      val lambda   = classOf[GreetingLambda].getConstructor().newInstance()
-      val response = invoke(lambda, """{"name":"Zoë 🌍"}""")
-      assertTrue(response == """{"message":"Hello, Zoë 🌍","requestId":"req-1"}""")
-    },
-    test(
-      "Circe JSON round-trips nulls, large integers and high-precision decimals"
-    ) {
-      val lambda = new ZIOLambda[Json, Json]:
-        type R = Unit
-        override def layer                                = ZLayer.succeed(())
-        override def apply(event: Json, context: Context) = ZIO.some(event)
-
-      val json =
-        """{"values":[null,9223372036854775808,1.23456789012345678901234567890123456789]}"""
-      assertTrue(invoke(lambda, json) == json, invoke(lambda, "null") == "null")
-    },
-    test(
-      "streams a large event, flushes the response and leaves both AWS streams open"
-    ) {
-      val name  = "abc" * 100000
-      val input =
-        new ByteArrayInputStream(s"""{"name":"$name"}""".getBytes(UTF_8)):
-          override def close(): Unit = throw new AssertionError("closed input")
-
-      var flushed = false
-
-      val output = new ByteArrayOutputStream():
-        override def flush(): Unit = flushed = true
-        override def close(): Unit = throw new AssertionError("closed output")
-
-      new GreetingLambda()
-        .handleRequest(input, output, new TestContext)
-
-      assertTrue(
-        flushed,
-        output.toString(UTF_8) == s"""{"message":"Hello, $name","requestId":"req-1"}"""
-      )
-    },
     test(
       "the layer is eager and shared, but invocation scopes close after every call"
     ) {
@@ -111,27 +38,29 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
           new AtomicInteger()
         })(_ => ZIO.succeed(released.incrementAndGet()).unit)
       }
-      val lambda = new ZIOLambda[String, String]:
+      val lambda = new ZIOLambda:
         type R = AtomicInteger
         override def layer = sharedLayer
 
-        override def apply(event: String, context: Context) =
+        override def apply(input: InputStream, output: OutputStream, context: Context) =
           for
             counter <- ZIO.service[AtomicInteger]
             _       <- ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit)
             count   <- ZIO.succeed(counter.incrementAndGet())
-          yield Option(s"$event-$count")
+            event   <- read(input)
+            _       <- write(output, s"$event-$count")
+          yield ()
 
       val atStartup  = acquired.get()
-      val first      = invoke(lambda, "\"a\"")
+      val first      = invokeLambda(lambda, "a")
       val afterFirst = finalized.get()
-      val second     = invoke(lambda, "\"b\"")
+      val second     = invokeLambda(lambda, "b")
 
       assertTrue(
         atStartup == 1,
-        first == "\"a-1\"",
+        first == "a-1",
         afterFirst == 1,
-        second == "\"b-2\"",
+        second == "b-2",
         finalized.get() == 2,
         acquired.get() == 1,
         released.get() == 0
@@ -148,13 +77,13 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       }
       ZIO
         .attempt {
-          new ZIOLambda[String, String]:
+          new ZIOLambda:
             type R = String
 
             override def layer = failingLayer
 
-            override def apply(event: String, context: Context) =
-              ZIO.some(event)
+            override def apply(input: InputStream, output: OutputStream, context: Context) =
+              ZIO.unit
         }
         .flip
         .map { failure =>
@@ -166,48 +95,54 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
         }
     },
     test("apply can compose effects that require multiple services") {
-      val lambda = new ZIOLambda[String, String]:
+      val lambda = new ZIOLambda:
         type R = String & Ref[Int]
         override def layer = ZLayer.succeed("hello") ++ ZLayer.fromZIO(Ref.make(0))
 
-        override def apply(event: String, context: Context) =
+        override def apply(input: InputStream, output: OutputStream, context: Context) =
           for
             greeting <- ZIO.service[String]
             count    <- ZIO.serviceWithZIO[Ref[Int]](_.updateAndGet(_ + 1))
-          yield Some(s"$greeting $event #$count")
+            event    <- read(input)
+            _        <- write(output, s"$greeting $event #$count")
+          yield ()
 
-      val first  = invoke(lambda, "\"Ada\"")
-      val second = invoke(lambda, "\"Bo\"")
-      assertTrue(first == "\"hello Ada #1\"", second == "\"hello Bo #2\"")
+      val first  = invokeLambda(lambda, "Ada")
+      val second = invokeLambda(lambda, "Bo")
+      assertTrue(first == "hello Ada #1", second == "hello Bo #2")
     },
     test("a val layer builds once per handler on its first invocation") {
       val acquired = new AtomicInteger()
-      class CounterLambda extends ZIOLambda[String, String]:
+      class CounterLambda extends ZIOLambda:
         type R = AtomicInteger
         override val layer = ZLayer.fromZIO(ZIO.succeed {
           acquired.incrementAndGet()
           new AtomicInteger()
         })
-        override def apply(event: String, context: Context) =
-          ZIO.serviceWith[R](count => Some(s"$event-${count.incrementAndGet()}"))
+        override def apply(input: InputStream, output: OutputStream, context: Context) =
+          for
+            count <- ZIO.service[R]
+            event <- read(input)
+            _     <- write(output, s"$event-${count.incrementAndGet()}")
+          yield ()
 
       val (lambda, warning) = withStderr(new CounterLambda)
       val (other, _)        = withStderr(new CounterLambda)
       val atStartup         = acquired.get()
-      val first             = invoke(lambda, "\"a\"")
-      val second            = invoke(other, "\"b\"")
-      val third             = invoke(lambda, "\"c\"")
+      val first             = invokeLambda(lambda, "a")
+      val second            = invokeLambda(other, "b")
+      val third             = invokeLambda(lambda, "c")
       assertTrue(
         warning.contains("try replacing any `val`s"),
         atStartup == 0,
-        first == "\"a-1\"",
-        second == "\"b-1\"",
-        third == "\"c-2\"",
+        first == "a-1",
+        second == "b-1",
+        third == "c-2",
         acquired.get() == 2
       )
     },
     test("CRaC hooks share the handler's services and close a fresh scope per callback") {
-      val lambda = new ZIOLambda[String, String]:
+      val lambda = new ZIOLambda:
         type R = Ref[String]
         override def layer = ZLayer.fromZIO(Ref.make(""))
 
@@ -219,52 +154,52 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
         override def beforeCheckpoint = record("checkpoint")
         override def afterRestore     = record("restore")
 
-        override def apply(event: String, context: Context) =
+        override def apply(input: InputStream, output: OutputStream, context: Context) =
           ZIO.serviceWithZIO[R]: log =>
-            log.get.asSome
+            log.get.flatMap(write(output, _))
 
       val context = crac.Core.getGlobalContext()
-      val initial = invoke(lambda, "\"a\"")
+      val initial = invokeLambda(lambda, "a")
       lambda.cracResource.beforeCheckpoint(context)
       lambda.cracResource.afterRestore(context)
-      val restored = invoke(lambda, "\"b\"")
+      val restored = invokeLambda(lambda, "b")
       lambda.cracResource.afterRestore(context)
-      val again = invoke(lambda, "\"c\"")
+      val again = invokeLambda(lambda, "c")
 
       assertTrue(
-        initial == "\"\"",
-        restored == "\"checkpoint!restore!\"",
-        again == "\"checkpoint!restore!restore!\""
+        initial == "",
+        restored == "checkpoint!restore!",
+        again == "checkpoint!restore!restore!"
       )
     },
     test("the default checkpoint hook builds a deferred layer once before the first request") {
       val acquired = new AtomicInteger()
-      val lambda   = new ZIOLambda[String, String]:
+      val lambda   = new ZIOLambda:
         type R = Int
         override val layer = ZLayer.fromZIO(ZIO.succeed(acquired.incrementAndGet()))
-        override def apply(event: String, context: Context) =
-          ZIO.serviceWith[Int](n => Some(n.toString))
+        override def apply(input: InputStream, output: OutputStream, context: Context) =
+          ZIO.serviceWithZIO[Int](n => write(output, n.toString))
 
       val startup = acquired.get()
       val context = crac.Core.getGlobalContext()
       lambda.cracResource.beforeCheckpoint(context)
       val checkpoint = acquired.get()
       lambda.cracResource.afterRestore(context)
-      val response = invoke(lambda, "\"a\"")
-      assertTrue(startup == 0, checkpoint == 1, acquired.get() == 1, response == "\"1\"")
+      val response = invokeLambda(lambda, "a")
+      assertTrue(startup == 0, checkpoint == 1, acquired.get() == 1, response == "1")
     },
     test("CRaC receives hook failures after finalizers run") {
       val finalized       = new AtomicInteger()
       val checkpointError = new IllegalStateException("checkpoint failed")
       val restoreError    = new IllegalStateException("restore failed")
-      val lambda          = new ZIOLambda[String, String]:
+      val lambda          = new ZIOLambda:
         type R = Unit
         override def layer                 = ZLayer.succeed(())
         private def fail(error: Throwable) =
           ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit) *> ZIO.fail(error)
-        override def beforeCheckpoint                       = fail(checkpointError)
-        override def afterRestore                           = fail(restoreError)
-        override def apply(event: String, context: Context) = ZIO.none
+        override def beforeCheckpoint = fail(checkpointError)
+        override def afterRestore     = fail(restoreError)
+        override def apply(input: InputStream, output: OutputStream, context: Context) = ZIO.unit
 
       val context = crac.Core.getGlobalContext()
       for
@@ -279,56 +214,17 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       )
     },
     test(
-      "malformed JSON and invalid event fields are rejected before the handler runs"
-    ) {
-      val lambda = new GreetingLambda()
-      assert(invoke(lambda, "{"))(throwsA[ParsingFailure]) &&
-      assert(invoke(lambda, """{"name":1}"""))(
-        throws(isSubtype[DecodingFailure](hasMessage(containsString("name"))))
-      )
-    },
-    test(
-      "trailing JSON fails without dumping the request in the error message"
-    ) {
-      ZIO.attempt(invoke(new GreetingLambda(), """{"name":"private"} {}""")).flip.map { error =>
-        assertTrue(error.isInstanceOf[ParsingFailure], !error.getMessage.contains("private"))
-      }
-    },
-    test(
-      "failure and None both finalize request resources and leave the handler usable"
-    ) {
-      val finalized = new AtomicInteger()
-      val lambda    = new ZIOLambda[Boolean, Json]:
-        type R = Unit
-        override def layer                                   = ZLayer.succeed(())
-        override def apply(event: Boolean, context: Context) =
-          ZIO.addFinalizer(ZIO.succeed(finalized.incrementAndGet()).unit) *>
-            (if event then ZIO.fail(new IllegalArgumentException("bad event"))
-             else ZIO.none)
-
-      for
-        failure <- ZIO.attempt(invoke(lambda, "true")).flip
-        afterFailure = finalized.get()
-        response <- ZIO.attempt(invoke(lambda, "false"))
-      yield assertTrue(
-        failure.isInstanceOf[IllegalArgumentException],
-        failure.getMessage == "bad event",
-        afterFailure == 1,
-        response == "",
-        finalized.get() == 2
-      )
-    },
-    test(
       "deadline interrupts the invocation, closes its scope and fails with no response"
     ) {
       val finalized = new AtomicInteger()
-      val lambda    = new ZIOLambda[Unit, Unit]:
+      val lambda    = new ZIOLambda:
         type R = Unit
         override def layer = ZLayer.succeed(())
         override def apply(
-            event: Unit,
+            input: InputStream,
+            output: OutputStream,
             context: Context
-        ): ZIO[Scope, Throwable, Option[Unit]] =
+        ): ZIO[Scope, Throwable, Unit] =
           ZIO.addFinalizer(
             ZIO.succeed(finalized.incrementAndGet()).unit
           ) *> ZIO.never
@@ -336,10 +232,10 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
         override def getRemainingTimeInMillis() = millis
       val output = new ByteArrayOutputStream()
       for
-        timeout <- ZIO.attempt(invoke(lambda, "{}", timed(250), output)).flip
+        timeout <- ZIO.attempt(invokeLambda(lambda, "", timed(250), output)).flip
         bytesAfterTimeout     = output.size()
         finalizedAfterTimeout = finalized.get()
-        expired <- ZIO.attempt(invoke(lambda, "{}", timed(0), output)).flip
+        expired <- ZIO.attempt(invokeLambda(lambda, "", timed(0), output)).flip
       yield assertTrue(
         timeout.isInstanceOf[TimeoutException],
         timeout.getMessage == "Invocation timed out after 250ms",
@@ -357,10 +253,10 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
       val context = new TestContext:
         override def getRemainingTimeInMillis() = budget.getAndDecrement()
       Ref.make(assertNever("handler was not invoked")).flatMap { checks =>
-        val lambda = new ZIOLambda[Json, Json]:
+        val lambda = new ZIOLambda:
           type R = Unit
-          override def layer                            = ZLayer.succeed(())
-          override def apply(event: Json, ctx: Context) =
+          override def layer = ZLayer.succeed(())
+          override def apply(input: InputStream, output: OutputStream, ctx: Context) =
             for
               first  <- ctx.remainingTime
               second <- ctx.remainingTime
@@ -378,13 +274,14 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
                   ctx.clientContext.isEmpty
                 )
               )
-            yield Some(event)
-        val response = invoke(lambda, """{ "a": 1 }""", context)
-        checks.get.map(_ && assertTrue(response == """{"a":1}"""))
+              _ <- ZIO.attempt(input.transferTo(output))
+            yield ()
+        val response = invokeLambda(lambda, "raw input", context)
+        checks.get.map(_ && assertTrue(response == "raw input"))
       }
     },
     test(
-      "Cognito and mobile context retain valid custom JSON and ignore malformed values"
+      "Cognito and mobile context preserve raw custom values"
     ) {
       val ctx = Context.fromJava(new TestContext:
         override def getIdentity() = new aws.CognitoIdentity:
@@ -416,7 +313,7 @@ object ZIOLambdaSuite extends ZIOSpecDefault:
         ctx.identity == Some(CognitoIdentity("id", "pool")),
         mobile.client == ClientContextClient("installation", "app", "version", "code", "package"),
         mobile.env == ClientContextEnv("17", "ios", "make", "model", "fr"),
-        mobile.custom.toJson.noSpaces == """{"key":[1,true]}"""
+        mobile.rawCustom == Map("key" -> "[1,true]", "bad" -> "{")
       )
     }
   ) @@ TestAspect.blocking
