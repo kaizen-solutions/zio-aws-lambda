@@ -1,3 +1,11 @@
+import laika.ast.Image
+import laika.ast.LengthUnit.px
+import laika.ast.Path.Root
+import laika.config.SyntaxHighlighting
+import laika.helium.config.{ColorQuintet, Favicon, ImageLink, TextLink}
+import laika.helium.Helium
+import laika.theme.config.Color.hex
+
 inThisBuild(
   Seq(
     scalaVersion     := "3.9.0",
@@ -41,7 +49,7 @@ inThisBuild(
 
 lazy val root = project
   .in(file("."))
-  .aggregate(core, circe, jsoniterScala)
+  .aggregate(core, circe, jsoniterScala, docs)
   .settings(
     name           := "zio-aws-lambda",
     publish / skip := true
@@ -97,5 +105,73 @@ lazy val jsoniterScala = project
     )
   )
 
+lazy val docs = project
+  .in(file("zio-aws-lambda-docs"))
+  .settings(
+    publish / skip            := true,
+    semanticdbEnabled         := false,
+    mdocIn                    := (LocalRootProject / baseDirectory).value / "docs",
+    mdocVariables             := Map("VERSION" -> version.value),
+    Laika / sourceDirectories := Seq(mdocOut.value),
+    laikaExtensions ++= Seq(laika.format.Markdown.GitHubFlavor, SyntaxHighlighting),
+    laikaTheme := {
+      val logo       = Root / "assets" / "kaizen.png"
+      val black      = hex("000000")
+      val white      = hex("ffffff")
+      val teal       = hex("2dd2be")
+      val surface    = hex("111615")
+      val foreground = hex("e0e6e5")
+
+      Helium.defaults.site
+        .themeColors(
+          primary = teal,
+          secondary = white,
+          primaryMedium = hex("303c3a"),
+          primaryLight = surface,
+          text = foreground,
+          background = black,
+          bgGradient = (black, black)
+        )
+        .site
+        .syntaxHighlightingColors(
+          base = ColorQuintet(surface, hex("8da19f"), hex("a5b6b3"), foreground, white),
+          wheel = ColorQuintet(hex("69b8b3"), teal, white, hex("b5e5cc"), hex("8ed3e9"))
+        )
+        .site
+        .darkMode
+        .disabled
+        .site
+        .removeFontResources(_.family != "IcoFont")
+        .site
+        .layout(
+          contentWidth = px(920),
+          navigationWidth = px(240),
+          topBarHeight = px(76),
+          defaultBlockSpacing = px(16),
+          defaultLineHeight = 1.65
+        )
+        .site
+        .topNavigationBar(
+          homeLink = ImageLink.internal(
+            Root / "README.md",
+            Image.internal(logo, alt = Some("Kaizen Solutions docs home"))
+          ),
+          navLinks = homepage.value.toSeq.map(url => TextLink.external(url.toString, "GitHub"))
+        )
+        .site
+        .favIcons(Favicon.internal(logo))
+        .site
+        .internalCSS(Root / "assets" / "kaizen.css")
+        .build
+    },
+    laikaSite / target := (LocalRootProject / baseDirectory).value / "target" / "github-pages",
+    laikaSite          := laikaSite.dependsOn(mdoc.toTask("")).value,
+    libraryDependencies +=
+      "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-macros" % jsoniterScalaV
+  )
+  .dependsOn(core, circe, jsoniterScala)
+  .enablePlugins(MdocPlugin, LaikaPlugin)
+
 addCommandAlias("lint", "; scalafmtAll; scalafixAll")
 addCommandAlias("lintEnforce", "; scalafmtCheckAll; scalafixAll --check")
+addCommandAlias("website", "docs/laikaSite")
