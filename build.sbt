@@ -117,6 +117,8 @@ lazy val docs = project
     mdocIn                    := (LocalRootProject / baseDirectory).value / "docs",
     mdocVariables             := Map("VERSION" -> version.value),
     Laika / sourceDirectories := Seq(mdocOut.value),
+    // Prevents a race condition in CI where Laika does not wait for mdoc to finish
+    Compile / runMain / clientSide := false,
     laikaExtensions ++= Seq(laika.format.Markdown.GitHubFlavor, SyntaxHighlighting),
     laikaTheme := {
       val logo       = Root / "assets" / "kaizen.png"
